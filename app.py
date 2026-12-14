@@ -82,7 +82,7 @@ input,select,button{font:inherit;padding:6px 9px;border:1px solid var(--line);bo
 input[type=number]{width:90px}button{background:var(--ink);color:#fff;cursor:pointer}
 button.red{background:var(--thread)}.msg{border-left:4px solid var(--thread);background:#fff;padding:10px;margin-bottom:8px}
 a{color:var(--thread)}
-</style></head><body><header><b>Hinara Kova</b><a href="/">Orders</a><a href="/workers">Workers</a>
+</style></head><body><header><b>Hinara Kova</b><a href="/all">View all</a><a href="/">Orders</a><a href="/workers">Workers</a>
 <a href="/attendance">Attendance</a></header><main>
 {% for m in get_flashed_messages() %}<div class="msg">{{m}}</div>{% endfor %}
 """
@@ -150,6 +150,31 @@ HISTORY = BASE + """
 {% else %}No tasks yet.{% endfor %}</div>
 <h2>Attendance</h2><div class="box">{% for d,s in days %}<div>{{d|nice}}: {{s}}</div>
 {% else %}Nothing marked yet.{% endfor %}</div>""" + END
+
+
+ALL = BASE + """
+<h2>Summary ({{day|nice}})</h2><div class="box">Total units: <b>{{orders|sum(attribute=3)}}</b> |
+Pending orders: <b>{{orders|rejectattr(4,'equalto','Completed')|list|length}}</b> | Workers: <b>{{people|length}}</b></div>
+{% for s in statuses %}<h2>{{s}}</h2><div class="box"><table><tr><th>ID</th><th>Garment</th><th>Fabric</th><th>Qty</th><th>Worker</th></tr>
+{% for o in orders if o[4]==s %}<tr><td>{{o[0]}}</td><td>{{o[1]}}</td><td>{{o[2]}}</td><td>{{o[3]}}</td><td>{{o[5]}}</td></tr>
+{% else %}<tr><td colspan="5">Nothing in this stage.</td></tr>{% endfor %}</table></div>{% endfor %}
+<h2>Workers</h2><div class="box"><table><tr><th>Name</th><th>Today</th><th>Current tasks</th><th>Last task</th></tr>
+{% for p in people %}<tr><td><a href="{{url_for('history', name=p.name)}}">{{p.name}}</a></td>
+<td>{{'Job left ' + (p.left|nice) if p.left else p.today}}</td>
+<td>{% for o in p.tasks %}#{{o[0]}} {{o[1]}} ({{o[4]}})<br>{% else %}None{% endfor %}</td>
+<td>{% for l in p.last %}#{{l[0]}} {{l[1]}} ({{l[2]}}, {{l[3]|nice}}){% else %}None{% endfor %}</td></tr>
+{% else %}<tr><td colspan="4">No workers yet.</td></tr>{% endfor %}</table></div>""" + END
+
+
+@app.route("/all")
+def view_all():
+    att = marks(today())
+    people = [{"name": n, "left": d, "today": att.get(n.lower(), "Not marked"), "tasks": pending(n),
+               "last": run("SELECT order_id, garment, note, day FROM history "
+                           "WHERE worker=? ORDER BY id DESC LIMIT 1", (n,))}
+              for n, d in run("SELECT name, left_date FROM workers ORDER BY name")]
+    return render_template_string(ALL, day=today(), statuses=STATUS, people=people,
+                                  orders=run("SELECT * FROM production ORDER BY order_id"))
 
 
 @app.route("/")
