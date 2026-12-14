@@ -1,0 +1,428 @@
+import sqlite3
+from datetime import date, datetime
+
+DB = "hinara_kova.db"
+STATUS = ["Cutting", "Sewing", "Finishing", "Completed"]
+
+
+def run(query, params=()):
+    conn = sqlite3.connect(DB)
+    rows = conn.execute(query, params).fetchall()
+    conn.commit()
+    conn.close()
+    return rows
+
+
+def setup():
+    run("""CREATE TABLE IF NOT EXISTS production (
+            order_id    INTEGER PRIMARY KEY AUTOINCREMENT,
+            garment     TEXT NOT NULL,
+            fabric      TEXT NOT NULL,
+            quantity    INTEGER NOT NULL CHECK(quantity > 0),
+            status      TEXT NOT NULL,
+            assigned_to TEXT NOT NULL)""")
+    run("""CREATE TABLE IF NOT EXISTS workers (
+            name      TEXT PRIMARY KEY COLLATE NOCASE,
+            left_date TEXT)""")
+    run("""CREATE TABLE IF NOT EXISTS attendance (
+            name TEXT COLLATE NOCASE, day TEXT, status TEXT,
+            PRIMARY KEY (name, day))""")
+    run("""CREATE TABLE IF NOT EXISTS history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            worker TEXT COLLATE NOCASE, order_id INTEGER,
+            garment TEXT, day TEXT, note TEXT)""")
+
+def nice(day):
+    return datetime.strptime(day, "%Y-%m-%d").strftime("%d-%m-%Y") if day else "-"
+
+
+def ask_date(label="Date"):
+    while True:
+        t = input(f"{label} (Enter=today, 15, or DD-MM-YYYY): ").strip()
+        try:
+            if not t:
+                return date.today().isoformat()
+            if t.isdigit():
+                return date.today().replace(day=int(t)).isoformat()
+            return datetime.strptime(t, "%d-%m-%Y").date().isoformat()
+        except ValueError:
+            print("Invalid date, try again.")
+
+
+def choose(title, options):
+    if not options:
+        print("No options available.")
+        return None
+    print(f"\n{title}")
+    for i, o in enumerate(options, 1):
+        print(f"{i}. {o}")
+    print("0. Cancel/Back")
+    while True:
+        c = input("Choose: ").strip()
+        if c == "0":
+            return None
+        if c.isdigit() and 1 <= int(c) <= len(options):
+            return options[int(c) - 1]
+        print("Choose a number from the list.")
+
+
+def yes(question):
+    return input(f"{question} (y/n): ").strip().lower() == "y"
+
+
+def left_date(name):
+    r = run("SELECT left_date FROM workers WHERE name=?", (name,))
+    return r[0][0] if r else None
+
+
+def attendance_on(name, day):
+    r = run("SELECT status FROM attendance WHERE name=? AND day=?", (name, day))
+    return r[0][0] if r else "Not marked"
+
+
+def active_workers(exclude=None):
+    rows = run("SELECT name FROM workers WHERE left_date IS NULL ORDER BY name")
+    return [r[0] for r in rows if r[0] != exclude]
+
+
+def pick_worker(title="Select a worker", include_left=False, exclude=None):
+    if include_left:
+        names = [r[0] for r in run("SELECT name FROM workers ORDER BY name")]
+    else:
+        names = active_workers(exclude)
+    today = date.today().isoformat()
+    labels = {}
+    for n in names:
+        tag = "Job Left" if left_date(n) else attendance_on(n, today)
+        labels[f"{n} [{tag}]"] = n
+    picked = choose(title, list(labels))
+    return labels.get(picked)
+
+
+def show(rows):
+    if not rows:
+        print("No data found.")
+        return
+    print("\nID | Garment | Fabric | Qty | Status | Assigned To")
+    for r in rows:
+        print(" | ".join(str(x) for x in r))
+
+
+def log(worker, order_id, garment, note, day=None):
+    run("INSERT INTO history (worker, order_id, garment, day, note) VALUES (?,?,?,?,?)",
+        (worker, order_id, garment, day or date.today().isoformat(), note))
+
+
+def pending(name):
+    return run("SELECT * FROM production WHERE assigned_to=? COLLATE NOCASE "
+               "AND status!='Completed'", (name,))
+
+
+def pick_order():
+    show(run("SELECT * FROM production"))
+    oid = input("Order ID: ").strip()
+    r = run("SELECT * FROM production WHERE order_id=?", (oid,))
+    if not r:
+        print("Order not found.")
+        return None
+    return r[0]
+
+
+def add_order():
+    if not active_workers():
+        print("Add workers first.")
+        return
+    g = input("Garment: ").strip()
+    f = input("Fabric: ").strip()
+    q = int(input("Quantity: "))
+    if not g or not f or q <= 0:
+        print("Garment, fabric and a valid quantity are required.")
+        return
+    s = choose("Status", STATUS)
+    if not s:
+        return
+    who = pick_worker("Which worker will do it?")
+    if not who:
+        print("Order not added.")
+        return
+    if attendance_on(who, date.today().isoformat()) == "Absent" and \
+            not yes(f"{who} is absent today. Assign anyway?"):
+        return
+    run("INSERT INTO production (garment, fabric, quantity, status, assigned_to) "
+        "VALUES (?,?,?,?,?)", (g, f, q, s, who))
+    if s == "Completed":
+        oid = run("SELECT MAX(order_id) FROM production")[0][0]
+        log(who, oid, g, "Completed")
+    print("Added!")
+
+
+def update_status():
+    o = pick_order()
+    if not o:
+        return
+    oid, garment, old, who = o[0], o[1], o[4], o[5]
+    new = choose("New status", STATUS)
+    if not new or new == old:
+        return
+    if old == "Completed":
+        run("DELETE FROM history WHERE order_id=? AND note='Completed'", (oid,))
+        if left_date(who):
+            print(f"{who} has left the job, select a new worker.")
+            who = pick_worker("Assign to whom?")
+            if not who:
+                return
+            run("UPDATE production SET assigned_to=? WHERE order_id=?", (who, oid))
+    run("UPDATE production SET status=? WHERE order_id=?", (new, oid))
+    if new == "Completed":
+        log(who, oid, garment, "Completed")
+    print("Status updated!")
+
+
+def update_qty():
+    o = pick_order()
+    if not o:
+        return
+    q = int(input("New qty: "))
+    if q <= 0:
+        print("Quantity must be greater than 0.")
+        return
+    run("UPDATE production SET quantity=? WHERE order_id=?", (q, o[0]))
+    print("Quantity updated!")
+
+
+def delete_order():
+    o = pick_order()
+    if o and yes(f"Delete the {o[1]} order?"):
+        run("DELETE FROM production WHERE order_id=?", (o[0],))
+        print("Deleted!")
+
+
+def replace_worker(old=None):
+    old = old or pick_worker("Replace which worker?", include_left=True)
+    if not old:
+        return
+    orders = pending(old)
+    if not orders:
+        print(f"{old} has no pending work.")
+        return
+    show(orders)
+    labels = {f"Order {o[0]} - {o[1]}": o for o in orders}
+    picked = choose("Which work to transfer?", ["All pending work"] + list(labels))
+    if not picked:
+        return
+    new = pick_worker(f"Who will replace {old}?", exclude=old)
+    if not new:
+        return
+    for o in (orders if picked == "All pending work" else [labels[picked]]):
+        run("UPDATE production SET assigned_to=? WHERE order_id=?", (new, o[0]))
+        log(old, o[0], o[1], f"Moved to {new}")
+    print(f"Work assigned to {new}!")
+
+
+def mark(name, day, status):
+    run("INSERT OR REPLACE INTO attendance VALUES (?,?,?)", (name, day, status))
+
+
+def mark_one():
+    name = pick_worker()
+    if not name:
+        return
+    day = ask_date()
+    status = choose("Attendance", ["Present", "Absent"])
+    if not status:
+        return
+    mark(name, day, status)
+    print(f"{name}: {status} ({nice(day)})")
+    if status == "Absent" and pending(name) and yes("Transfer their work to someone else?"):
+        replace_worker(name)
+
+
+def mark_all():
+    names = active_workers()
+    if not names:
+        print("No workers found.")
+        return
+    day = ask_date()
+    for i, n in enumerate(names, 1):
+        print(f"{i}. {n}")
+    text = input("Numbers of absent workers (e.g. 1,3), Enter = all present: ")
+    nums = [x.strip() for x in text.split(",") if x.strip()]
+    if any(not x.isdigit() or not 1 <= int(x) <= len(names) for x in nums):
+        print("Invalid number, nothing saved.")
+        return
+    absent = {int(x) for x in nums}
+    for i, n in enumerate(names, 1):
+        mark(n, day, "Absent" if i in absent else "Present")
+    print(f"Attendance saved ({nice(day)}).")
+
+
+def job_left():
+    name = pick_worker("Who left the job?")
+    if not name:
+        return
+    day = ask_date("Job left date")
+    if not yes(f"Mark {name} as Job Left from {nice(day)}?"):
+        return
+    run("UPDATE workers SET left_date=? WHERE name=?", (day, name))
+    print("Saved.")
+    if pending(name):
+        print(f"{name} has pending work, choose a replacement.")
+        replace_worker(name)
+
+
+def add_worker():
+    name = input("Worker name: ").strip()
+    if not name:
+        return
+    try:
+        run("INSERT INTO workers (name) VALUES (?)", (name,))
+        print("Worker added!")
+    except sqlite3.IntegrityError:
+        print("This name already exists.")
+
+
+def rename_worker():
+    old = pick_worker(include_left=True)
+    if not old:
+        return
+    new = input("New name: ").strip()
+    if not new:
+        return
+    try:
+        run("UPDATE workers SET name=? WHERE name=?", (new, old))
+    except sqlite3.IntegrityError:
+        print("This name already exists.")
+        return
+    run("UPDATE production SET assigned_to=? WHERE assigned_to=? COLLATE NOCASE", (new, old))
+    run("UPDATE attendance SET name=? WHERE name=?", (new, old))
+    run("UPDATE history SET worker=? WHERE worker=?", (new, old))
+    print("Name updated!")
+
+
+def rejoin():
+    rows = run("SELECT name FROM workers WHERE left_date IS NOT NULL")
+    name = choose("Who rejoined?", [r[0] for r in rows])
+    if name:
+        run("UPDATE workers SET left_date=NULL WHERE name=?", (name,))
+        print(f"{name} is active again.")
+
+
+def view_workers():
+    today = date.today().isoformat()
+    for name, left in run("SELECT name, left_date FROM workers ORDER BY name"):
+        status = f"Job Left ({nice(left)})" if left else attendance_on(name, today)
+        current = ", ".join(f"#{o[0]} {o[1]} ({o[4]})" for o in pending(name))
+        last = run("SELECT order_id, garment, note, day FROM history "
+                   "WHERE worker=? ORDER BY id DESC LIMIT 1", (name,))
+        print(f"\n{name} - {status}")
+        print(f"   Current task: {current or 'None'}")
+        if last:
+            oid, garment, note, day = last[0]
+            print(f"   Last task   : #{oid} {garment} ({note}, {nice(day)})")
+        else:
+            print("   Last task   : None")
+
+
+def view_day():
+    day = ask_date()
+    print(f"\nAttendance - {nice(day)}")
+    for name, left in run("SELECT name, left_date FROM workers ORDER BY name"):
+        if left and day >= left:
+            if day == left:
+                print(f"{name}: Job Left")
+            continue
+        print(f"{name}: {attendance_on(name, day)}")
+
+
+def view_history():
+    name = pick_worker(include_left=True)
+    if not name:
+        return
+    print(f"\n--- {name} ---")
+    if left_date(name):
+        print(f"Job left: {nice(left_date(name))}")
+    for day, status in run("SELECT day, status FROM attendance WHERE name=? ORDER BY day", (name,)):
+        print(f"{nice(day)}: {status}")
+    print("Task history:")
+    for oid, garment, note, day in run(
+            "SELECT order_id, garment, note, day FROM history WHERE worker=? ORDER BY id", (name,)):
+        print(f"#{oid} {garment} - {note} ({nice(day)})")
+
+
+def by_status():
+    s = choose("Status", STATUS)
+    if s:
+        show(run("SELECT * FROM production WHERE status=?", (s,)))
+
+
+def search():
+    show(run("SELECT * FROM production WHERE garment LIKE ?",
+             ("%" + input("Search: ") + "%",)))
+
+
+def workload():
+    for name, n, units in run("SELECT assigned_to, COUNT(*), SUM(quantity) FROM production "
+                              "WHERE status!='Completed' GROUP BY assigned_to"):
+        print(f"{name}: {n} pending orders, {units} units")
+
+
+def summary():
+    total = run("SELECT SUM(quantity) FROM production")[0][0] or 0
+    done = run("SELECT SUM(quantity) FROM production WHERE status='Completed'")[0][0] or 0
+    print(f"Total units: {total} | Completed: {done} | In progress: {total - done}")
+
+
+def submenu(title, actions):
+    while True:
+        picked = choose(f"--- {title} ---", list(actions))
+        if not picked:
+            return
+        try:
+            actions[picked]()
+        except ValueError:
+            print("Invalid input, try again.")
+
+
+def need(action, orders=False):
+    def wrapped():
+        if not run("SELECT 1 FROM workers"):
+            print("Add workers first.")
+        elif orders and not run("SELECT 1 FROM production"):
+            print("Add a garment first.")
+        else:
+            action()
+    return wrapped
+
+
+def view_menu():
+    submenu("WHAT DO YOU WANT TO VIEW?", {
+        "All orders": need(lambda: show(run("SELECT * FROM production")), True),
+        "Pending orders": need(lambda: show(run("SELECT * FROM production WHERE status!='Completed'")), True),
+        "Filter by status": need(by_status, True),
+        "Garment search": need(search, True),
+        "Workers (current + last task)": need(view_workers),
+        "Attendance by date": need(view_day),
+        "Full history of a worker": need(view_history),
+        "Team workload": need(workload, True),
+        "Summary": need(summary, True)})
+
+
+def worker_menu():
+    submenu("EDIT WORKERS", {
+        "Mark attendance for all": need(mark_all),
+        "Mark one worker present/absent": need(mark_one),
+        "Mark job left": need(job_left),
+        "Replacement / transfer work": need(replace_worker, True),
+        "Add new worker": add_worker,
+        "Edit name": need(rename_worker),
+        "Rejoin worker (undo left)": need(rejoin)})
+
+
+setup()
+submenu("HINARA KOVA APPAREL PRODUCTION (0 = Exit)", {
+    "Add new garment": need(add_order),
+    "Status update": need(update_status, True),
+    "Quantity update": need(update_qty, True),
+    "Order delete": need(delete_order, True),
+    "View": view_menu,
+    "Edit workers": worker_menu})
